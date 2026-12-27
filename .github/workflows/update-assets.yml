@@ -1,0 +1,95 @@
+name: ArcAssets
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 0 * * *'
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: Rebuild all jacket JPEGs
+        type: boolean
+        default: false
+
+concurrency:
+  group: arcassets-main
+  cancel-in-progress: false
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: .github
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: .github/requirements.txt
+      - run: python -m pip install --only-binary=":all:" -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Check for Arcaea updates
+        if: github.event_name != 'push'
+        env:
+          FORCE: ${{ inputs.force_rebuild }}
+        run: |
+          if [[ "$FORCE" == "true" ]]; then
+            python -m scripts.update --force
+          else
+            python -m scripts.update
+          fi
+      - name: Validate both JPEG sizes and the JSON API
+        run: python -m scripts.update --check
+      - id: publish
+        name: Commit changed data only
+        working-directory: .
+        run: |
+          git add -- public/v1
+          if ! git diff --cached --quiet; then
+            version=$(jq -er '.version' public/v1/version.json)
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git commit -m "Update assets for Arcaea $version"
+            git push origin HEAD:main
+          elif [[ "$GITHUB_EVENT_NAME" == "schedule" ]]; then
+            echo 'skip=true' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Stage the JSON and JPEG API
+        if: steps.publish.outputs.skip != 'true'
+        working-directory: .
+        run: |
+          mkdir "$RUNNER_TEMP/arcassets"
+          cp -R public/v1 "$RUNNER_TEMP/arcassets/"
+          # Legacy URLs are published only in the Pages artifact.
+          for file in "$RUNNER_TEMP"/arcassets/v1/songs/*/song.json; do
+            cp "$file" "${file%/song.json}.json"
+          done
+      - if: steps.publish.outputs.skip != 'true'
+        uses: actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa # v3
+        with:
+          path: ${{ runner.temp }}/arcassets
+    outputs:
+      skip: ${{ steps.publish.outputs.skip }}
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4
